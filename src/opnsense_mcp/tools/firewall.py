@@ -519,6 +519,41 @@ async def opn_add_alias(
     }
 
 
+_ALIAS_READONLY_FIELDS = frozenset(
+    {
+        "counters",
+        "current_items",
+        "last_updated",
+        "eval_nomatch",
+        "eval_match",
+        "in_block_p",
+        "in_block_b",
+        "in_pass_p",
+        "in_pass_b",
+        "out_block_p",
+        "out_block_b",
+        "out_pass_p",
+        "out_pass_b",
+    }
+)
+
+
+def _flatten_alias_fields(alias: dict[str, Any]) -> dict[str, Any]:
+    """Convert an alias/get payload into the flat shape alias/set accepts."""
+    flat: dict[str, Any] = {}
+    for key, value in alias.items():
+        if key in _ALIAS_READONLY_FIELDS:
+            continue
+        if key == "password" and not value:
+            continue  # never echo back a blank (masked) password and wipe the stored one
+        if isinstance(value, dict):
+            selected = [k for k, opt in value.items() if isinstance(opt, dict) and str(opt.get("selected")) == "1"]
+            flat[key] = ("\n" if key == "content" else ",").join(selected)
+        else:
+            flat[key] = value
+    return flat
+
+
 @mcp.tool()
 async def opn_update_alias(
     ctx: Context,
@@ -563,9 +598,14 @@ async def opn_update_alias(
     api = get_api(ctx)
     api.require_writes()
 
-    # Read current alias state
+    # Read current alias state. OPNsense returns option/list fields (type, proto,
+    # interface, content, categories, ...) as {key: {"value": ..., "selected": 0|1}}
+    # maps, which alias/set rejects — flatten them back to plain values, and drop
+    # read-only statistics fields.
     raw = await api.get("firewall.alias.get", path_suffix=uuid)
-    current = raw.get("alias", {})
+    current = _flatten_alias_fields(raw.get("alias", {}))
+    if not current:
+        return {"error": f"Alias '{uuid}' not found"}
 
     # Merge only provided fields
     if name is not None:
