@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Any
 
 from fastmcp import Context
@@ -42,6 +44,147 @@ async def opn_list_kea_leases(
         "kea.leases4.search",
         {"current": 1, "rowCount": min(limit, 500), "searchPhrase": search},
     )
+
+
+# --- Kea DHCPv4 Reservation Management ---
+
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
+
+
+@mcp.tool()
+async def opn_list_kea_subnets(
+    ctx: Context,
+    search: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List Kea DHCPv4 subnets.
+
+    Use this to find the subnet UUID needed for reservations, or to see which
+    networks Kea serves. Key fields: uuid, subnet (CIDR), pools, description.
+    Returns: dict with 'rows' (list of subnets) and 'rowCount' (total).
+    """
+    api = get_api(ctx)
+    return await api.post(
+        "kea.dhcpv4.search_subnet",
+        {"current": 1, "rowCount": min(limit, 500), "searchPhrase": search},
+    )
+
+
+@mcp.tool()
+async def opn_list_kea_reservations(
+    ctx: Context,
+    search: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List Kea DHCPv4 static reservations (fixed IP per MAC address).
+
+    Key fields: uuid, subnet, ip_address, hw_address, hostname, description.
+    Returns: dict with 'rows' (list of reservations) and 'rowCount' (total).
+    """
+    api = get_api(ctx)
+    return await api.post(
+        "kea.dhcpv4.search_reservation",
+        {"current": 1, "rowCount": min(limit, 500), "searchPhrase": search},
+    )
+
+
+@mcp.tool()
+async def opn_add_kea_reservation(
+    ctx: Context,
+    ip_address: str,
+    hw_address: str,
+    subnet: str = "",
+    hostname: str = "",
+    description: str = "",
+) -> dict[str, Any]:
+    """Create a Kea DHCPv4 reservation (pin a device's MAC to a fixed IP) and apply it.
+
+    Parameters:
+    - ip_address: the IPv4 address to reserve (e.g. '192.168.70.52')
+    - hw_address: the device MAC address (aa:bb:cc:dd:ee:ff)
+    - subnet: subnet UUID or CIDR (e.g. '192.168.70.0/24'). If omitted, the
+      Kea subnet that contains ip_address is selected automatically.
+    - hostname: optional hostname to hand out
+    - description: optional description
+
+    The device picks up the reserved address at its next DHCP renewal.
+    Kea is reconfigured automatically; changes take effect immediately.
+    Returns: dict with 'result', 'uuid', 'subnet', 'reconfigure_status', and
+    'validations' if OPNsense rejected the input.
+    """
+    try:
+        ip = ipaddress.IPv4Address(ip_address.strip())
+    except ValueError:
+        return {"error": f"Invalid IPv4 address '{ip_address}'"}
+    if not _MAC_RE.match(hw_address.strip()):
+        return {"error": f"Invalid MAC address '{hw_address}'. Expected aa:bb:cc:dd:ee:ff"}
+
+    api = get_api(ctx)
+    api.require_writes()
+
+    # Resolve the subnet: accept a UUID as-is, otherwise match by CIDR or by containing ip_address.
+    subnet_uuid = subnet.strip()
+    subnet_cidr = ""
+    if not subnet_uuid or "/" in subnet_uuid:
+        subnets = await api.post("kea.dhcpv4.search_subnet", {"current": 1, "rowCount": 500, "searchPhrase": ""})
+        wanted = subnet_uuid
+        subnet_uuid = ""
+        try:
+            wanted_net = ipaddress.IPv4Network(wanted, strict=False) if wanted else None
+        except ValueError:
+            return {"error": f"Invalid subnet '{wanted}'. Use a UUID or CIDR like 192.168.70.0/24"}
+        for row in subnets.get("rows", []):
+            try:
+                net = ipaddress.IPv4Network(str(row.get("subnet", "")), strict=False)
+            except ValueError:
+                continue
+            if (wanted_net and net == wanted_net) or (not wanted_net and ip in net):
+                subnet_uuid, subnet_cidr = row.get("uuid", ""), str(net)
+                break
+        if not subnet_uuid:
+            return {"error": f"No Kea subnet found for '{wanted or ip_address}'. Use opn_list_kea_subnets."}
+
+    reservation: dict[str, str] = {
+        "subnet": subnet_uuid,
+        "ip_address": str(ip),
+        "hw_address": hw_address.strip().lower().replace("-", ":"),
+        "hostname": hostname,
+        "description": description,
+    }
+    add_result = await api.post("kea.dhcpv4.add_reservation", {"reservation": reservation})
+    if add_result.get("result") != "saved":
+        return {"result": add_result.get("result", "failed"), "validations": add_result.get("validations", {})}
+
+    reconfigure_result = await api.post("kea.service.reconfigure")
+    get_config_cache(ctx).invalidate()
+    return {
+        "result": "saved",
+        "uuid": add_result.get("uuid", ""),
+        "subnet": subnet_cidr or subnet_uuid,
+        "reconfigure_status": reconfigure_result.get("status", "unknown"),
+    }
+
+
+@mcp.tool()
+async def opn_delete_kea_reservation(
+    ctx: Context,
+    uuid: str,
+) -> dict[str, Any]:
+    """Delete a Kea DHCPv4 reservation by UUID and apply the configuration.
+
+    Use opn_list_kea_reservations first to find the UUID.
+    Returns: dict with 'result' (str), 'uuid' (str), and 'reconfigure_status'.
+    """
+    api = get_api(ctx)
+    api.require_writes()
+    result = await api.post("kea.dhcpv4.del_reservation", path_suffix=uuid)
+    reconfigure_result = await api.post("kea.service.reconfigure")
+    get_config_cache(ctx).invalidate()
+    return {
+        "result": result.get("result", ""),
+        "uuid": uuid,
+        "reconfigure_status": reconfigure_result.get("status", "unknown"),
+    }
 
 
 @mcp.tool()

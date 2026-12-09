@@ -13,7 +13,10 @@ from opnsense_mcp.server import get_api, get_config_cache, get_savepoint_manager
 _VALID_ACTIONS = frozenset({"pass", "block", "reject"})
 _VALID_DIRECTIONS = frozenset({"in", "out"})
 _VALID_IP_PROTOCOLS = frozenset({"inet", "inet6", "inet46"})
-_VALID_ALIAS_TYPES = frozenset({"host", "network", "port", "urltable", "geoip"})
+_VALID_ALIAS_TYPES = frozenset(
+    {"host", "network", "port", "url", "urltable", "geoip", "networkgroup", "mac", "asn", "dynipv6host"}
+)
+_ALIAS_TYPES_TEXT = ", ".join(sorted(_VALID_ALIAS_TYPES))
 _VALID_NAT_PROTOCOLS = frozenset({"TCP", "UDP", "TCP/UDP"})
 _ALIAS_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _CATEGORY_NAME_RE = re.compile(r"^[^,]{1,255}$")
@@ -474,7 +477,10 @@ async def opn_add_alias(
     Parameters:
     - name: alias name (alphanumeric and underscores only, no spaces)
     - alias_type: 'host' (IPs), 'network' (CIDRs), 'port' (ports/ranges),
-      'urltable' (URL-based IP list), 'geoip' (country codes)
+      'url' / 'urltable' (URL-based IP lists), 'geoip' (country codes),
+      'networkgroup' (other aliases), 'mac' (MAC addresses - matches a device
+      regardless of its IP), 'asn' (AS numbers), 'dynipv6host' (IPv6 suffixes).
+      For 'mac', content is full MAC addresses (aa:bb:cc:dd:ee:ff).
     - content: alias entries separated by newlines. For GeoIP, use country codes
       (one per line, e.g. 'DE\\nFR\\nNL'). For host/network, use IPs/CIDRs.
     - description: human-readable description
@@ -483,7 +489,7 @@ async def opn_add_alias(
     """
     if alias_type not in _VALID_ALIAS_TYPES:
         return {
-            "error": (f"Invalid alias_type '{alias_type}'. Must be one of: host, network, port, urltable, geoip"),
+            "error": (f"Invalid alias_type '{alias_type}'. Must be one of: {_ALIAS_TYPES_TEXT}"),
         }
     if not _ALIAS_NAME_RE.match(name):
         return {
@@ -539,7 +545,8 @@ async def opn_update_alias(
     - name: new alias name (alphanumeric and underscores only)
     - content: new alias entries separated by newlines
     - description: new description
-    - alias_type: new type ('host', 'network', 'port', 'urltable', 'geoip')
+    - alias_type: new type ('host', 'network', 'port', 'url', 'urltable', 'geoip',
+      'networkgroup', 'mac', 'asn', 'dynipv6host')
     - enabled: enable/disable the alias
 
     Returns: dict with 'result' (str) and 'uuid' (str).
@@ -550,7 +557,7 @@ async def opn_update_alias(
         }
     if alias_type is not None and alias_type not in _VALID_ALIAS_TYPES:
         return {
-            "error": f"Invalid alias_type '{alias_type}'. Must be one of: host, network, port, urltable, geoip",
+            "error": f"Invalid alias_type '{alias_type}'. Must be one of: {_ALIAS_TYPES_TEXT}",
         }
 
     api = get_api(ctx)
