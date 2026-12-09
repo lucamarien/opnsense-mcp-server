@@ -30,6 +30,7 @@ BLOCKED_ENDPOINTS: frozenset[str] = frozenset(
 ENDPOINT_REGISTRY: dict[str, tuple[str, str]] = {
     # Firmware (unchanged across versions)
     "firmware.status": ("core/firmware/status", "core/firmware/status"),
+    "firewall.alias.reconfigure": ("firewall/alias/reconfigure", "firewall/alias/reconfigure"),
     # Diagnostics / Interfaces
     "interface.arp": (
         "diagnostics/interface/getArp",

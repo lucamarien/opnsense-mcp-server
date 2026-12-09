@@ -37,6 +37,12 @@ def _failed_message(revision: str, what: str) -> str:
     return f"{what[:1].upper()}{what[1:]} failed. No changes were applied."
 
 
+async def _apply_aliases(api: Any) -> str:
+    """Load saved alias changes into the running firewall (pf tables)."""
+    result = await api.post("firewall.alias.reconfigure")
+    return str(result.get("status", "unknown"))
+
+
 @mcp.tool()
 async def opn_list_firewall_rules(
     ctx: Context,
@@ -511,11 +517,14 @@ async def opn_add_alias(
             },
         },
     )
+    apply_status = await _apply_aliases(api) if result.get("result") == "saved" else "skipped"
     get_config_cache(ctx).invalidate()
     return {
         "result": result.get("result", ""),
         "uuid": result.get("uuid", ""),
         "name": name,
+        "apply_status": apply_status,
+        **({"validations": result["validations"]} if "validations" in result else {}),
     }
 
 
@@ -620,10 +629,13 @@ async def opn_update_alias(
         current["enabled"] = "1" if enabled else "0"
 
     result = await api.post("firewall.alias.set", {"alias": current}, path_suffix=uuid)
+    apply_status = await _apply_aliases(api) if result.get("result") == "saved" else "skipped"
     get_config_cache(ctx).invalidate()
     return {
         "result": result.get("result", ""),
         "uuid": uuid,
+        "apply_status": apply_status,
+        **({"validations": result["validations"]} if "validations" in result else {}),
     }
 
 
@@ -647,10 +659,12 @@ async def opn_delete_alias(
     api = get_api(ctx)
     api.require_writes()
     result = await api.post("firewall.alias.del", path_suffix=uuid)
+    apply_status = await _apply_aliases(api)
     get_config_cache(ctx).invalidate()
     return {
         "result": result.get("result", ""),
         "uuid": uuid,
+        "apply_status": apply_status,
     }
 
 
@@ -671,10 +685,12 @@ async def opn_toggle_alias(
     api = get_api(ctx)
     api.require_writes()
     result = await api.post("firewall.alias.toggle", path_suffix=uuid)
+    apply_status = await _apply_aliases(api)
     get_config_cache(ctx).invalidate()
     return {
         "result": result.get("result", ""),
         "uuid": uuid,
+        "apply_status": apply_status,
     }
 
 
