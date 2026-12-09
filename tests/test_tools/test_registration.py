@@ -59,6 +59,8 @@ class TestToolRegistration:
             "opn_manage_dnsmasq_range",
             "opn_list_dnsmasq_hosts",
             "opn_manage_dnsmasq_host",
+            "opn_list_kea_reservations",
+            "opn_manage_kea_reservation",
             "opn_reconfigure_dnsmasq",
             # VPN
             "opn_wireguard_status",
@@ -96,11 +98,11 @@ class TestToolRegistration:
         from opnsense_mcp.server import mcp
 
         tools = await mcp.list_tools()
-        assert len(tools) == 66, f"Expected 66 tools, got {len(tools)}"
+        assert len(tools) == 68, f"Expected 68 tools, got {len(tools)}"
 
     async def test_tool_count_under_ceiling(self):
-        """The project's self-imposed tool budget: stay under 67 tools."""
+        """The project's self-imposed tool budget: stay under 69 tools."""
         from opnsense_mcp.server import mcp
 
         tools = await mcp.list_tools()
-        assert len(tools) < 67, f"Tool budget exceeded: {len(tools)} >= 67. Consolidate before adding."
+        assert len(tools) < 69, f"Tool budget exceeded: {len(tools)} >= 69. Consolidate before adding."

@@ -8,8 +8,10 @@ from opnsense_mcp.tools.dhcp import (
     opn_list_dhcp_leases,
     opn_list_dnsmasq_hosts,
     opn_list_dnsmasq_ranges,
+    opn_list_kea_reservations,
     opn_manage_dnsmasq_host,
     opn_manage_dnsmasq_range,
+    opn_manage_kea_reservation,
     opn_reconfigure_dnsmasq,
 )
 
@@ -236,4 +238,113 @@ class TestReconfigureDnsmasq:
 
     async def test_writes_disabled(self, mock_ctx_no_writes):
         result = await opn_reconfigure_dnsmasq(mock_ctx_no_writes)
+        assert result["error_type"] == "writes_disabled"
+
+
+class TestListKeaReservations:
+    async def test_calls_search_reservation(self, mock_api, mock_ctx):
+        mock_api.post = AsyncMock(return_value={"rows": []})
+        await opn_list_kea_reservations(mock_ctx, search="nas", limit=20)
+        mock_api.post.assert_called_once_with(
+            "kea.dhcpv4.search_reservation",
+            {"current": 1, "rowCount": 20, "searchPhrase": "nas"},
+        )
+
+
+_KEA_SUBNETS = {
+    "rows": [
+        {"uuid": "subnet-lan", "subnet": "192.168.1.0/24"},
+        {"uuid": "subnet-iot", "subnet": "192.168.70.0/24"},
+    ]
+}
+
+
+class TestManageKeaReservation:
+    async def test_add_requires_ip_and_mac(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock()
+        result = await opn_manage_kea_reservation(mock_ctx_writes, action="add", ip="192.168.1.50")
+        assert result["error_type"] == "validation"
+        assert "mac" in result["error"]
+        mock_api_writes.post.assert_not_called()
+
+    async def test_add_rejects_invalid_ip(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock()
+        result = await opn_manage_kea_reservation(
+            mock_ctx_writes, action="add", ip="192.168.1.999", mac="aa:bb:cc:dd:ee:ff"
+        )
+        assert result["error_type"] == "validation"
+        mock_api_writes.post.assert_not_called()
+
+    async def test_add_auto_selects_subnet_and_reconfigures(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock(
+            side_effect=[
+                _KEA_SUBNETS,
+                {"result": "saved", "uuid": "res-1"},
+                {"status": "ok"},
+            ]
+        )
+        result = await opn_manage_kea_reservation(
+            mock_ctx_writes,
+            action="add",
+            ip="192.168.70.52",
+            mac="aa:bb:cc:dd:ee:ff",
+            hostname="console",
+            description="Console",
+        )
+        endpoints = [c[0][0] for c in mock_api_writes.post.call_args_list]
+        assert endpoints == [
+            "kea.dhcpv4.search_subnet",
+            "kea.dhcpv4.add_reservation",
+            "kea.service.reconfigure",
+        ]
+        config = mock_api_writes.post.call_args_list[1][0][1]["reservation"]
+        assert config == {
+            "subnet": "subnet-iot",
+            "ip_address": "192.168.70.52",
+            "hw_address": "aa:bb:cc:dd:ee:ff",
+            "hostname": "console",
+            "description": "Console",
+        }
+        assert result["uuid"] == "res-1"
+        assert result["reconfigure_status"] == "ok"
+
+    async def test_add_with_explicit_subnet_skips_lookup(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock(side_effect=[{"result": "saved", "uuid": "res-2"}, {"status": "ok"}])
+        await opn_manage_kea_reservation(
+            mock_ctx_writes, action="add", ip="192.168.1.50", mac="aa:bb:cc:dd:ee:ff", subnet="subnet-lan"
+        )
+        endpoints = [c[0][0] for c in mock_api_writes.post.call_args_list]
+        assert endpoints == ["kea.dhcpv4.add_reservation", "kea.service.reconfigure"]
+        assert mock_api_writes.post.call_args_list[0][0][1]["reservation"]["subnet"] == "subnet-lan"
+
+    async def test_add_no_matching_subnet(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock(return_value=_KEA_SUBNETS)
+        result = await opn_manage_kea_reservation(mock_ctx_writes, action="add", ip="10.0.0.5", mac="aa:bb:cc:dd:ee:ff")
+        assert result["error_type"] == "validation"
+        mock_api_writes.post.assert_called_once()  # only the subnet lookup
+
+    async def test_update_requires_uuid(self, mock_ctx_writes):
+        result = await opn_manage_kea_reservation(mock_ctx_writes, action="update", ip="192.168.1.51")
+        assert result["error_type"] == "validation"
+
+    async def test_update_sends_only_provided(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock(side_effect=[{"result": "saved"}, {"status": "ok"}])
+        await opn_manage_kea_reservation(mock_ctx_writes, action="update", uuid="res-1", ip="192.168.1.51")
+        call = mock_api_writes.post.call_args_list[0]
+        assert call[0][0] == "kea.dhcpv4.set_reservation"
+        assert call[0][1] == {"reservation": {"ip_address": "192.168.1.51"}}
+        assert call[1]["path_suffix"] == "res-1"
+
+    async def test_delete_reconfigures(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock(side_effect=[{"result": "deleted"}, {"status": "ok"}])
+        result = await opn_manage_kea_reservation(mock_ctx_writes, action="delete", uuid="res-1")
+        endpoints = [c[0][0] for c in mock_api_writes.post.call_args_list]
+        assert endpoints == ["kea.dhcpv4.del_reservation", "kea.service.reconfigure"]
+        assert mock_api_writes.post.call_args_list[0][1]["path_suffix"] == "res-1"
+        assert result["uuid"] == "res-1"
+
+    async def test_writes_disabled(self, mock_ctx_no_writes):
+        result = await opn_manage_kea_reservation(
+            mock_ctx_no_writes, action="add", ip="192.168.1.50", mac="aa:bb:cc:dd:ee:ff"
+        )
         assert result["error_type"] == "writes_disabled"
