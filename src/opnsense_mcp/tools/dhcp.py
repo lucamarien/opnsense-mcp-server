@@ -1,11 +1,13 @@
-"""DHCP tools — lease listing across backends, dnsmasq range and static host management."""
+"""DHCP tools — lease listing across backends, dnsmasq range/host and Kea reservation management."""
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any, Literal
 
 from fastmcp import Context
 
+from opnsense_mcp.api_client import OPNsenseAPI
 from opnsense_mcp.config_cache import detect_dhcp_backend
 from opnsense_mcp.server import get_api, get_config_cache, mcp
 from opnsense_mcp.tools._util import (
@@ -348,3 +350,148 @@ async def opn_reconfigure_dnsmasq(ctx: Context) -> dict[str, Any]:
     result = await api.post("dnsmasq.service.reconfigure")
     get_config_cache(ctx).invalidate()
     return {"status": result.get("status", "unknown"), "service": "dnsmasq"}
+
+
+@mcp.tool(annotations=READ_ONLY)
+@catch_api_errors
+async def opn_list_kea_reservations(
+    ctx: Context,
+    search: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List Kea DHCPv4 static reservations (a fixed IP per client MAC).
+
+    Use this to see which clients have a reserved address, to check for an
+    existing reservation before adding one, or to find a UUID for
+    opn_manage_kea_reservation.
+
+    Key fields: ip_address, hw_address (MAC), hostname, description, subnet
+    (UUID; '%subnet' holds the CIDR).
+
+    Note: Requires the Kea DHCP server (OPNsense 24.7+).
+    Returns: dict with 'rows' (list of reservations) and 'rowCount' (total).
+    """
+    api = get_api(ctx)
+    return await api.post(
+        "kea.dhcpv4.search_reservation",
+        {"current": 1, "rowCount": clamp_limit(limit), "searchPhrase": search},
+    )
+
+
+async def _resolve_kea_subnet(api: OPNsenseAPI, ip: str) -> str:
+    """Return the UUID of the Kea subnet that contains ip, or '' if none does."""
+    address = ipaddress.ip_address(ip)
+    subnets = await api.post("kea.dhcpv4.search_subnet", {"current": 1, "rowCount": 500, "searchPhrase": ""})
+    for row in subnets.get("rows", []):
+        try:
+            if address in ipaddress.ip_network(str(row.get("subnet", "")), strict=False):
+                return str(row.get("uuid", ""))
+        except ValueError:
+            continue
+    return ""
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+@catch_api_errors
+async def opn_manage_kea_reservation(
+    ctx: Context,
+    action: Literal["add", "update", "delete"],
+    uuid: str = "",
+    ip: str | None = None,
+    mac: str | None = None,
+    subnet: str | None = None,
+    hostname: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any]:
+    """Add, update, or delete a Kea DHCPv4 reservation (applies immediately).
+
+    The Kea service is reconfigured automatically after every change —
+    changes take effect immediately and are NOT auto-revertible. A client
+    picks up a new or changed reservation when it renews its lease; after a
+    delete it gets a dynamic address from the pool instead.
+
+    Actions:
+    - 'add': create a reservation. Requires ip and mac. If subnet is
+      omitted, the Kea subnet containing ip is selected automatically.
+    - 'update': modify the reservation identified by uuid. Only provided
+      parameters change.
+    - 'delete': remove the reservation identified by uuid.
+
+    Parameters:
+    - ip: address to reserve (e.g. '192.168.1.50')
+    - mac: client MAC address (e.g. 'aa:bb:cc:dd:ee:ff')
+    - subnet: Kea subnet UUID; optional for 'add' (auto-selected from ip)
+    - hostname: hostname handed to the client
+    - description: human-readable description
+
+    Use opn_list_kea_reservations first to find UUIDs and avoid duplicates.
+    Note: Requires the Kea DHCP server (OPNsense 24.7+).
+    Returns: dict with 'result', 'uuid', and 'reconfigure_status'.
+    """
+    if action in ("update", "delete") and not uuid:
+        return {"error": f"uuid is required for action '{action}'", "error_type": "validation"}
+    if ip:
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            return {"error": f"Invalid IPv4 address '{ip}'", "error_type": "validation"}
+
+    api = get_api(ctx)
+    api.require_writes()
+
+    if action == "delete":
+        result = await api.post("kea.dhcpv4.del_reservation", path_suffix=uuid)
+        reconfigure = await api.post("kea.service.reconfigure")
+        get_config_cache(ctx).invalidate()
+        return {
+            "result": result.get("result", ""),
+            "uuid": uuid,
+            "reconfigure_status": reconfigure.get("status", "unknown"),
+        }
+
+    if action == "add":
+        missing = [n for n, v in (("ip", ip), ("mac", mac)) if not v]
+        if missing:
+            return {
+                "error": f"Required for action 'add': {', '.join(missing)}",
+                "error_type": "validation",
+            }
+        if not subnet:
+            subnet = await _resolve_kea_subnet(api, str(ip))
+            if not subnet:
+                return {
+                    "error": f"No Kea subnet contains {ip}; pass subnet explicitly",
+                    "error_type": "validation",
+                }
+
+    reservation: dict[str, str] = {}
+    if subnet is not None:
+        reservation["subnet"] = subnet
+    if ip is not None:
+        reservation["ip_address"] = ip
+    if mac is not None:
+        reservation["hw_address"] = mac
+    if hostname is not None:
+        reservation["hostname"] = hostname
+    if description is not None:
+        reservation["description"] = description
+
+    if action == "add":
+        result = await api.post("kea.dhcpv4.add_reservation", {"reservation": reservation})
+        reconfigure = await api.post("kea.service.reconfigure")
+        get_config_cache(ctx).invalidate()
+        return {
+            "result": result.get("result", "unknown"),
+            "uuid": result.get("uuid", ""),
+            "reconfigure_status": reconfigure.get("status", "unknown"),
+        }
+
+    # update
+    result = await api.post("kea.dhcpv4.set_reservation", {"reservation": reservation}, path_suffix=uuid)
+    reconfigure = await api.post("kea.service.reconfigure")
+    get_config_cache(ctx).invalidate()
+    return {
+        "result": result.get("result", ""),
+        "uuid": uuid,
+        "reconfigure_status": reconfigure.get("status", "unknown"),
+    }

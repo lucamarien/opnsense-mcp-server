@@ -211,6 +211,27 @@ ENDPOINT_REGISTRY: dict[str, tuple[str, str]] = {
     "kea.leases4.search": ("kea/leases4/search", "kea/leases4/search"),
     "kea.dhcpv4.get": ("kea/dhcpv4/get", "kea/dhcpv4/get"),
     "kea.service.status": ("kea/service/status", "kea/service/status"),
+    "kea.service.reconfigure": ("kea/service/reconfigure", "kea/service/reconfigure"),
+    "kea.dhcpv4.search_subnet": (
+        "kea/dhcpv4/searchSubnet",
+        "kea/dhcpv4/search_subnet",
+    ),
+    "kea.dhcpv4.search_reservation": (
+        "kea/dhcpv4/searchReservation",
+        "kea/dhcpv4/search_reservation",
+    ),
+    "kea.dhcpv4.add_reservation": (
+        "kea/dhcpv4/addReservation",
+        "kea/dhcpv4/add_reservation",
+    ),
+    "kea.dhcpv4.set_reservation": (
+        "kea/dhcpv4/setReservation",
+        "kea/dhcpv4/set_reservation",
+    ),
+    "kea.dhcpv4.del_reservation": (
+        "kea/dhcpv4/delReservation",
+        "kea/dhcpv4/del_reservation",
+    ),
     # dnsmasq DHCP/DNS
     "dnsmasq.leases.search": ("dnsmasq/leases/search", "dnsmasq/leases/search"),
     "dnsmasq.settings.get": ("dnsmasq/settings/get", "dnsmasq/settings/get"),
