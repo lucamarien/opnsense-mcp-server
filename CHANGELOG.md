@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Read-only API keys can now detect the OPNsense version without "System: Firmware" (#19).**
+  When `core/firmware/status` returns HTTP 403, the server reads the dashboard's
+  System Information widget. This requires only "Lobby: Dashboard" from 24.7.6
+  onward, or "Lobby: Login / Logout / Dashboard" on 24.7 through 24.7.5.
+  Detection supports both camelCase and snake_case endpoints and Business Edition
+  version strings. Dashboard outages now report the original HTTP status.
+
 ## [0.4.2] - 2026-11-03
 
 ### Security

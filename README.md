@@ -31,6 +31,7 @@ This MCP server is designed with security as the primary concern:
 3. Either edit an existing user or create a dedicated API user:
    - For production use, create a dedicated user (e.g., `mcp-api`) with only the privileges needed
    - For read-only access, assign the user to a group with read-only API access
+   - For version detection, grant **Lobby: Dashboard** on 24.7.6 and later, or **Lobby: Login / Logout / Dashboard** on 24.7 through 24.7.5. Leave **System: Firmware** off read-only keys because it also permits firmware updates, package installs and reboots.
 4. Scroll down to the **API keys** section and click the **+** button
 5. A key/secret pair will be generated and a file (`apikey.txt`) will be downloaded
 6. The file contains two lines — `key=your-api-key-here` and `secret=your-api-secret-here`
@@ -375,6 +376,7 @@ The server automatically detects the OPNsense version on first connection and se
 
 - The API user may lack permissions for the requested endpoint
 - For write operations, ensure `OPNSENSE_ALLOW_WRITES=true` is set
+- If every tool fails with "Version detection failed: HTTP 403", check that the API user has **Lobby: Dashboard** (called **Lobby: Login / Logout / Dashboard** on 24.7 through 24.7.5).
 
 ### Tool-Specific Issues
 
