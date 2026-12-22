@@ -30,6 +30,12 @@ BLOCKED_ENDPOINTS: frozenset[str] = frozenset(
 ENDPOINT_REGISTRY: dict[str, tuple[str, str]] = {
     # Firmware (unchanged across versions)
     "firmware.status": ("core/firmware/status", "core/firmware/status"),
+    # Dashboard "System Information" widget ("Lobby: Dashboard" privilege);
+    # version-detection fallback for keys without "System: Firmware"
+    "system.information": (
+        "diagnostics/system/systemInformation",
+        "diagnostics/system/system_information",
+    ),
     # Diagnostics / Interfaces
     "interface.arp": (
         "diagnostics/interface/getArp",
@@ -631,7 +637,14 @@ class OPNsenseAPI:
         return result
 
     async def _ensure_version_detected(self) -> None:
-        """Detect OPNsense version on first call (lazy, cached)."""
+        """Detect OPNsense version on first call (lazy, cached).
+
+        Reads ``core/firmware/status``, which needs the "System: Firmware"
+        privilege. That privilege also grants firmware updates, package
+        installs and reboots, so read-only keys usually lack it; on HTTP 403
+        (and only then) the version is read from the dashboard's System
+        Information widget instead, which needs "Lobby: Dashboard".
+        """
         if self._detected_version is not None:
             return
 
@@ -643,6 +656,11 @@ class OPNsenseAPI:
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             msg = "Failed to connect to OPNsense for version detection"
             raise OPNsenseAPIError(msg) from exc
+
+        if response.status_code == 403:
+            self._detected_version = await self._detect_version_from_system_information()
+            self._use_snake_case = self._detected_version >= _VERSION_THRESHOLD
+            return
 
         if response.status_code >= 400:
             msg = f"Version detection failed: HTTP {response.status_code}"
@@ -661,6 +679,55 @@ class OPNsenseAPI:
             raise OPNsenseAPIError(msg) from exc
 
         self._use_snake_case = self._detected_version >= _VERSION_THRESHOLD
+
+    async def _detect_version_from_system_information(self) -> tuple[int, int]:
+        """Read (major, minor) from the dashboard's System Information widget.
+
+        This fallback for keys without "System: Firmware" requires only
+        "Lobby: Dashboard" from 24.7.6 onward, or "Lobby: Login / Logout /
+        Dashboard" on 24.7 through 24.7.5. Its ACL lists the camelCase path up to
+        25.1 and the snake_case path from 25.7, so both are tried, snake_case
+        first. ``versions[0]`` is ``"<product_name> <product_version>-<arch>"``
+        in every release, e.g. ``"OPNsense 26.7.10-amd64"`` or
+        ``"OPNsense Business 25.10-amd64"``.
+
+        Returns:
+            The detected (major, minor) version tuple.
+
+        Raises:
+            OPNsenseAPIError: If a request fails unexpectedly or neither path
+                yields a parseable version (status_code 403).
+        """
+        camel_path, snake_path = ENDPOINT_REGISTRY["system.information"]
+        for path in (snake_path, camel_path):
+            self._check_blocklist(path)
+            try:
+                response = await self._client.get(f"/{path}")
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                msg = "Failed to connect to OPNsense for version detection"
+                raise OPNsenseAPIError(msg) from exc
+
+            # The other spelling may be absent or excluded by this release's ACL.
+            if response.status_code in (403, 404):
+                continue
+            if response.status_code >= 400:
+                msg = f"Version detection failed: HTTP {response.status_code} on {path}"
+                raise OPNsenseAPIError(msg, status_code=response.status_code)
+
+            try:
+                version_line = response.json()["versions"][0]
+                match = re.search(r"\s(\d+)\.(\d+)", version_line)
+                if match:
+                    return (int(match.group(1)), int(match.group(2)))
+            except (ValueError, TypeError, KeyError, IndexError):
+                continue
+
+        msg = (
+            "Version detection failed: HTTP 403 on core/firmware/status and no version "
+            "from the dashboard's System Information widget. Check that the API user has "
+            '"Lobby: Dashboard" (called "Lobby: Login / Logout / Dashboard" on 24.7 through 24.7.5).'
+        )
+        raise OPNsenseAPIError(msg, status_code=403)
 
     def _resolve_endpoint(self, logical_name: str) -> str:
         """Resolve a logical endpoint name to an API path.

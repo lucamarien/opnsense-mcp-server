@@ -185,6 +185,189 @@ class TestVersionDetection:
             await api._ensure_version_detected()
 
 
+# --- Version Detection Fallback (read-only keys without "System: Firmware") ---
+
+_FIRMWARE_PATH = "/core/firmware/status"
+_SYSINFO_SNAKE = "/diagnostics/system/system_information"
+_SYSINFO_CAMEL = "/diagnostics/system/systemInformation"
+
+
+def _route_get(mock_httpx_client, routes):
+    """Answer client.get(path) from a {path: response} map; unknown paths get a 404."""
+
+    async def _get(path, *args, **kwargs):
+        return routes.get(path, _make_response(status_code=404))
+
+    mock_httpx_client.get.side_effect = _get
+
+
+def _sysinfo(version_line):
+    """Mock diagnostics/system/system_information body with the given versions[0]."""
+    return _make_response(json_data={"name": "fw.example", "versions": [version_line, "FreeBSD 14.3"]})
+
+
+def _requested_paths(mock_httpx_client):
+    return [c.args[0] for c in mock_httpx_client.get.call_args_list]
+
+
+class TestVersionDetectionFallback:
+    """403 on core/firmware/status falls back to the dashboard System Information widget."""
+
+    async def test_full_key_does_not_fall_back(self, mock_config, mock_httpx_client, firmware_status_26_x):
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(json_data=firmware_status_26_x),
+                _SYSINFO_SNAKE: _sysinfo("OPNsense 99.1-amd64"),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        await api._ensure_version_detected()
+        assert api._detected_version == (26, 1)
+        assert _requested_paths(mock_httpx_client) == [_FIRMWARE_PATH]
+
+    # versions[0] per release, and which path that release's "Lobby: Dashboard" ACL
+    # allows: camelCase systemInformation on 24.7-25.1 (and Business 24.10/25.4, which
+    # are built on them), snake_case system_information from 25.7 (Business 25.10+).
+    # A restricted key gets 403 on the path its release's ACL doesn't list.
+    @pytest.mark.parametrize(
+        ("version_line", "expected", "snake_case"),
+        [
+            ("OPNsense 24.7.12_4-amd64", (24, 7), False),
+            ("OPNsense 25.1.12-amd64", (25, 1), False),
+            ("OPNsense Business 24.10.2-amd64", (24, 10), False),
+            ("OPNsense Business 25.4.3-amd64", (25, 4), False),
+            ("OPNsense 25.7-amd64", (25, 7), True),
+            ("OPNsense 26.1.2_5-aarch64", (26, 1), True),
+            ("OPNsense 26.7.10-amd64", (26, 7), True),
+            ("OPNsense Business 25.10-amd64", (25, 10), True),
+        ],
+    )
+    async def test_readonly_key_across_releases(
+        self, mock_config, mock_httpx_client, version_line, expected, snake_case
+    ):
+        allowed, denied = (_SYSINFO_SNAKE, _SYSINFO_CAMEL) if snake_case else (_SYSINFO_CAMEL, _SYSINFO_SNAKE)
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(status_code=403),
+                allowed: _sysinfo(version_line),
+                denied: _make_response(status_code=403),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        await api._ensure_version_detected()
+        assert api._detected_version == expected
+        assert api._use_snake_case is snake_case
+        # snake_case is tried first; pre-25.7 releases need the extra camelCase call
+        expected_paths = [_FIRMWARE_PATH, _SYSINFO_SNAKE] + ([] if snake_case else [_SYSINFO_CAMEL])
+        assert _requested_paths(mock_httpx_client) == expected_paths
+
+    async def test_readonly_key_resolves_endpoints_for_detected_release(self, mock_config, mock_httpx_client):
+        """After fallback detection, tool endpoints use the detected release's naming."""
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(status_code=403),
+                _SYSINFO_CAMEL: _sysinfo("OPNsense 25.1.12-amd64"),
+                "/diagnostics/interface/getArp": _make_response(json_data={"rows": []}),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        assert await api.get("interface.arp") == {"rows": []}
+        assert _requested_paths(mock_httpx_client)[-1] == "/diagnostics/interface/getArp"
+
+    async def test_readonly_key_without_dashboard_privilege(self, mock_config, mock_httpx_client):
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(status_code=403),
+                _SYSINFO_SNAKE: _make_response(status_code=403),
+                _SYSINFO_CAMEL: _make_response(status_code=403),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        with pytest.raises(OPNsenseAPIError, match="Lobby: Dashboard") as exc_info:
+            await api._ensure_version_detected()
+        assert exc_info.value.status_code == 403
+        assert "Lobby: Login / Logout / Dashboard" in str(exc_info.value)
+        assert "24.7.5" in str(exc_info.value)
+        assert "System: Firmware" not in str(exc_info.value)
+        assert api._detected_version is None
+        assert _requested_paths(mock_httpx_client) == [_FIRMWARE_PATH, _SYSINFO_SNAKE, _SYSINFO_CAMEL]
+
+    @pytest.mark.parametrize(
+        ("path", "status"),
+        [(_SYSINFO_SNAKE, 503), (_SYSINFO_CAMEL, 500), (_SYSINFO_SNAKE, 401), (_SYSINFO_SNAKE, 429)],
+    )
+    async def test_dashboard_http_error_preserves_status(self, mock_config, mock_httpx_client, path, status):
+        routes = {_FIRMWARE_PATH: _make_response(status_code=403), path: _make_response(status_code=status)}
+        if path == _SYSINFO_CAMEL:
+            routes[_SYSINFO_SNAKE] = _make_response(status_code=403)
+        _route_get(mock_httpx_client, routes)
+        api = _make_api(mock_config, mock_httpx_client)
+        with pytest.raises(OPNsenseAPIError, match=f"Version detection failed: HTTP {status}") as exc_info:
+            await api._ensure_version_detected()
+        assert exc_info.value.status_code == status
+        assert "Lobby: Dashboard" not in str(exc_info.value)
+        assert api.detected_version is None
+        expected_paths = [_FIRMWARE_PATH, _SYSINFO_SNAKE]
+        if path == _SYSINFO_CAMEL:
+            expected_paths.append(_SYSINFO_CAMEL)
+        assert _requested_paths(mock_httpx_client) == expected_paths
+
+    async def test_unparseable_system_information_raises(self, mock_config, mock_httpx_client):
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(status_code=403),
+                _SYSINFO_SNAKE: _make_response(json_data={"versions": []}),
+                _SYSINFO_CAMEL: _sysinfo("unknown"),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        with pytest.raises(OPNsenseAPIError, match="Lobby: Dashboard"):
+            await api._ensure_version_detected()
+
+    async def test_fallback_connect_error_raises(self, mock_config, mock_httpx_client):
+        async def _get(path, *args, **kwargs):
+            if path == _FIRMWARE_PATH:
+                return _make_response(status_code=403)
+            raise httpx.ConnectError("refused")
+
+        mock_httpx_client.get.side_effect = _get
+        api = _make_api(mock_config, mock_httpx_client)
+        with pytest.raises(OPNsenseAPIError, match="Failed to connect"):
+            await api._ensure_version_detected()
+
+    async def test_firmware_server_error_does_not_fall_back(self, mock_config, mock_httpx_client):
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(status_code=500),
+                _SYSINFO_SNAKE: _sysinfo("OPNsense 26.7.10-amd64"),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        with pytest.raises(OPNsenseAPIError, match=r"Version detection failed: HTTP 500") as exc_info:
+            await api._ensure_version_detected()
+        assert exc_info.value.status_code == 500
+        assert _requested_paths(mock_httpx_client) == [_FIRMWARE_PATH]
+
+    async def test_fallback_detection_cached(self, mock_config, mock_httpx_client):
+        _route_get(
+            mock_httpx_client,
+            {
+                _FIRMWARE_PATH: _make_response(status_code=403),
+                _SYSINFO_SNAKE: _sysinfo("OPNsense 26.7.10-amd64"),
+            },
+        )
+        api = _make_api(mock_config, mock_httpx_client)
+        await api._ensure_version_detected()
+        await api._ensure_version_detected()
+        assert mock_httpx_client.get.call_count == 2
+
+
 # --- HTTP Method Tests ---
 
 
