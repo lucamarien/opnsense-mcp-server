@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from unittest.mock import AsyncMock
+from unittest.mock import call as mock_call
 
 import pytest
 
@@ -514,7 +515,7 @@ class TestOpnAddAlias:
             name="my_hosts",
             content="192.168.1.1\n192.168.1.2",
         )
-        call_args = mock_api_writes.post.call_args
+        call_args = mock_api_writes.post.call_args_list[0]
         assert call_args[0][0] == "firewall.alias.add"
         alias = call_args[0][1]["alias"]
         assert alias["name"] == "my_hosts"
@@ -550,7 +551,7 @@ class TestOpnAddAlias:
             alias_type="geoip",
             content="DE\nFR\nNL",
         )
-        alias = mock_api_writes.post.call_args[0][1]["alias"]
+        alias = mock_api_writes.post.call_args_list[0][0][1]["alias"]
         assert alias["type"] == "geoip"
         assert alias["content"] == "DE\nFR\nNL"
 
@@ -886,12 +887,16 @@ class TestOpnUpdateAlias:
 
     _CURRENT_ALIAS = {
         "alias": {
-            "name": "my_hosts",
-            "type": "host",
-            "content": "192.168.1.1\n192.168.1.2",
-            "description": "My hosts",
             "enabled": "1",
-            "proto": "",
+            "name": "my_hosts",
+            "type": {"host": {"value": "Host(s)", "selected": 1}, "network": {"value": "Network(s)", "selected": 0}},
+            "proto": {"IPv4": {"value": "IPv4", "selected": 1}, "IPv6": {"value": "IPv6", "selected": 1}},
+            "content": {
+                "192.168.1.1": {"value": "192.168.1.1", "selected": 1},
+                "other_alias": {"value": "other_alias", "selected": 0},
+            },
+            "password": "",
+            "description": "My hosts",
         },
     }
 
@@ -899,10 +904,8 @@ class TestOpnUpdateAlias:
         mock_api_writes.get = AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(self._CURRENT_ALIAS))
         mock_api_writes.post = AsyncMock(return_value={"result": "saved"})
         result = await opn_update_alias(mock_ctx_writes, uuid="alias-uuid-1", name="renamed_hosts")
-        alias = mock_api_writes.post.call_args[0][1]["alias"]
-        assert alias["name"] == "renamed_hosts"
-        assert alias["type"] == "host"
-        assert alias["content"] == "192.168.1.1\n192.168.1.2"
+        alias = mock_api_writes.post.call_args_list[0][0][1]["alias"]
+        assert alias == {"name": "renamed_hosts"}
         assert result["result"] == "saved"
         assert result["uuid"] == "alias-uuid-1"
 
@@ -910,9 +913,8 @@ class TestOpnUpdateAlias:
         mock_api_writes.get = AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(self._CURRENT_ALIAS))
         mock_api_writes.post = AsyncMock(return_value={"result": "saved"})
         await opn_update_alias(mock_ctx_writes, uuid="alias-uuid-1", content="10.0.0.1\n10.0.0.2")
-        alias = mock_api_writes.post.call_args[0][1]["alias"]
-        assert alias["content"] == "10.0.0.1\n10.0.0.2"
-        assert alias["name"] == "my_hosts"
+        alias = mock_api_writes.post.call_args_list[0][0][1]["alias"]
+        assert alias == {"content": "10.0.0.1\n10.0.0.2"}
 
     async def test_updates_multiple_fields(self, mock_api_writes, mock_ctx_writes):
         mock_api_writes.get = AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(self._CURRENT_ALIAS))
@@ -926,7 +928,7 @@ class TestOpnUpdateAlias:
             description="Updated",
             enabled=False,
         )
-        alias = mock_api_writes.post.call_args[0][1]["alias"]
+        alias = mock_api_writes.post.call_args_list[0][0][1]["alias"]
         assert alias["name"] == "new_name"
         assert alias["content"] == "10.0.0.0/24"
         assert alias["type"] == "network"
@@ -960,9 +962,43 @@ class TestOpnUpdateAlias:
         mock_api_writes.post = AsyncMock(return_value={"result": "saved"})
         await opn_update_alias(mock_ctx_writes, uuid="alias-uuid-1", name="new")
         mock_api_writes.get.assert_called_once_with("firewall.alias.get", path_suffix="alias-uuid-1")
+        assert mock_api_writes.post.call_args_list == [
+            mock_call("firewall.alias.set", {"alias": {"name": "new"}}, path_suffix="alias-uuid-1"),
+            mock_call("firewall.alias.reconfigure"),
+        ]
+
+    async def test_unknown_uuid_is_not_upserted(self, mock_api_writes, mock_ctx_writes):
+        # get_item still lists the other aliases under content for an unknown UUID
+        mock_api_writes.get = AsyncMock(return_value={"alias": {"content": {"other": {"selected": 0}}}})
+        mock_api_writes.post = AsyncMock()
+        result = await opn_update_alias(mock_ctx_writes, uuid="missing", name="new")
+        assert "not found" in result["error"]
+        mock_api_writes.post.assert_not_called()
+
+    async def test_no_fields_is_an_error(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.post = AsyncMock()
+        result = await opn_update_alias(mock_ctx_writes, uuid="alias-uuid-1")
+        assert "error" in result
+        mock_api_writes.post.assert_not_called()
+
+    async def test_validation_failure_is_reported_and_not_applied(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.get = AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(self._CURRENT_ALIAS))
+        validations = {"alias.content": "Entry is not valid"}
+        mock_api_writes.post = AsyncMock(return_value={"result": "failed", "validations": validations})
+        result = await opn_update_alias(mock_ctx_writes, uuid="alias-uuid-1", content="bogus")
+        assert result["validations"] == validations
+        assert result["reconfigure_status"] == "skipped"
         mock_api_writes.post.assert_called_once()
-        assert mock_api_writes.post.call_args[0][0] == "firewall.alias.set"
-        assert mock_api_writes.post.call_args[1]["path_suffix"] == "alias-uuid-1"
+
+    async def test_reconfigure_failure_keeps_saved_result(self, mock_api_writes, mock_ctx_writes):
+        mock_api_writes.get = AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(self._CURRENT_ALIAS))
+        mock_api_writes.post = AsyncMock(side_effect=[{"result": "saved"}, OPNsenseAPIError("boom")])
+        result = await opn_update_alias(mock_ctx_writes, uuid="alias-uuid-1", name="new")
+        assert result["result"] == "saved"
+        assert result["reconfigure_status"] == "failed: boom"
+
+    def test_reconfigure_endpoint_is_registered(self, mock_api_writes):
+        assert mock_api_writes._resolve_endpoint("firewall.alias.reconfigure") == "firewall/alias/reconfigure"
 
 
 class TestOpnDeleteAlias:
@@ -971,7 +1007,10 @@ class TestOpnDeleteAlias:
     async def test_deletes_by_uuid(self, mock_api_writes, mock_ctx_writes):
         mock_api_writes.post = AsyncMock(return_value={"result": "deleted"})
         result = await opn_delete_alias(mock_ctx_writes, uuid="alias-to-delete")
-        mock_api_writes.post.assert_called_once_with("firewall.alias.del", path_suffix="alias-to-delete")
+        assert mock_api_writes.post.call_args_list == [
+            mock_call("firewall.alias.del", path_suffix="alias-to-delete"),
+            mock_call("firewall.alias.reconfigure"),
+        ]
         assert result["result"] == "deleted"
         assert result["uuid"] == "alias-to-delete"
 
@@ -997,10 +1036,13 @@ class TestOpnToggleAlias:
     """Tests for opn_toggle_alias."""
 
     async def test_toggles_by_uuid(self, mock_api_writes, mock_ctx_writes):
-        mock_api_writes.post = AsyncMock(return_value={"result": "toggled"})
+        mock_api_writes.post = AsyncMock(return_value={"result": "Disabled"})
         result = await opn_toggle_alias(mock_ctx_writes, uuid="alias-toggle-1")
-        mock_api_writes.post.assert_called_once_with("firewall.alias.toggle", path_suffix="alias-toggle-1")
-        assert result["result"] == "toggled"
+        assert mock_api_writes.post.call_args_list == [
+            mock_call("firewall.alias.toggle", path_suffix="alias-toggle-1"),
+            mock_call("firewall.alias.reconfigure"),
+        ]
+        assert result["result"] == "Disabled"
         assert result["uuid"] == "alias-toggle-1"
 
     async def test_requires_writes_enabled(self, mock_ctx):
@@ -1008,14 +1050,14 @@ class TestOpnToggleAlias:
             await opn_toggle_alias(mock_ctx, uuid="alias-uuid-1")
 
     async def test_invalidates_config_cache(self, mock_api_writes, mock_ctx_writes):
-        mock_api_writes.post = AsyncMock(return_value={"result": "toggled"})
+        mock_api_writes.post = AsyncMock(return_value={"result": "Disabled"})
         cache = mock_ctx_writes.lifespan_context["config_cache"]
         cache._stale = False
         await opn_toggle_alias(mock_ctx_writes, uuid="alias-uuid-1")
         assert cache._stale
 
     async def test_returns_result(self, mock_api_writes, mock_ctx_writes):
-        mock_api_writes.post = AsyncMock(return_value={"result": "toggled"})
+        mock_api_writes.post = AsyncMock(return_value={"result": "Disabled"})
         result = await opn_toggle_alias(mock_ctx_writes, uuid="alias-uuid-1")
         assert "result" in result
         assert "uuid" in result

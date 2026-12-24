@@ -116,6 +116,7 @@ ENDPOINT_REGISTRY: dict[str, tuple[str, str]] = {
         "firewall/alias/toggleItem",
         "firewall/alias/toggle_item",
     ),
+    "firewall.alias.reconfigure": ("firewall/alias/reconfigure", "firewall/alias/reconfigure"),
     # Firewall categories
     "firewall.category.search": (
         "firewall/category/searchItem",

@@ -7,7 +7,7 @@ from typing import Any
 
 from fastmcp import Context
 
-from opnsense_mcp.api_client import OPNsenseAPIError
+from opnsense_mcp.api_client import OPNsenseAPI, OPNsenseAPIError
 from opnsense_mcp.server import get_api, get_config_cache, get_savepoint_manager, mcp
 
 _VALID_ACTIONS = frozenset({"pass", "block", "reject"})
@@ -18,6 +18,28 @@ _VALID_NAT_PROTOCOLS = frozenset({"TCP", "UDP", "TCP/UDP"})
 _ALIAS_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _CATEGORY_NAME_RE = re.compile(r"^[^,]{1,255}$")
 _HEX_COLOR_RE = re.compile(r"^[0-9a-fA-F]{6}$")
+
+
+async def _finish_alias_write(api: OPNsenseAPI, result: dict[str, Any], ok: str) -> dict[str, Any]:
+    """Apply a saved alias change and build the outcome fields for the tool result.
+
+    Alias writes only persist configuration; the pf tables keep their old content
+    until firewall.alias.reconfigure runs. A reconfigure failure is reported rather
+    than raised, because the configuration change itself was already saved.
+    """
+    outcome: dict[str, Any] = {"result": result.get("result", "")}
+    if "validations" in result:
+        outcome["validations"] = result["validations"]
+    if str(outcome["result"]).lower() not in ok.split("|"):
+        outcome["reconfigure_status"] = "skipped"
+        return outcome
+    try:
+        applied = await api.post("firewall.alias.reconfigure")
+    except OPNsenseAPIError as exc:
+        outcome["reconfigure_status"] = f"failed: {exc}"
+    else:
+        outcome["reconfigure_status"] = str(applied.get("status", "unknown"))
+    return outcome
 
 
 def _applied_message(revision: str, what: str) -> str:
@@ -505,9 +527,10 @@ async def opn_add_alias(
             },
         },
     )
+    outcome = await _finish_alias_write(api, result, ok="saved")
     get_config_cache(ctx).invalidate()
     return {
-        "result": result.get("result", ""),
+        **outcome,
         "uuid": result.get("uuid", ""),
         "name": name,
     }
@@ -523,7 +546,7 @@ async def opn_update_alias(
     alias_type: str | None = None,
     enabled: bool | None = None,
 ) -> dict[str, Any]:
-    """Update an existing firewall alias by UUID (read-modify-write).
+    """Update an existing firewall alias by UUID.
 
     Use this when you need to rename an alias, change its content (IPs, networks,
     ports), modify its description, or change its type. Only the parameters you
@@ -556,26 +579,33 @@ async def opn_update_alias(
     api = get_api(ctx)
     api.require_writes()
 
-    # Read current alias state
-    raw = await api.get("firewall.alias.get", path_suffix=uuid)
-    current = raw.get("alias", {})
-
-    # Merge only provided fields
+    # Send only the changed fields: OPNsense leaves omitted ones untouched. Echoing
+    # the get_item response back fails with HTTP 500, because it returns select
+    # fields and content as option maps, and it would blank the masked password.
+    changes: dict[str, Any] = {}
     if name is not None:
-        current["name"] = name
+        changes["name"] = name
     if content is not None:
-        current["content"] = content
+        changes["content"] = content
     if description is not None:
-        current["description"] = description
+        changes["description"] = description
     if alias_type is not None:
-        current["type"] = alias_type
+        changes["type"] = alias_type
     if enabled is not None:
-        current["enabled"] = "1" if enabled else "0"
+        changes["enabled"] = "1" if enabled else "0"
+    if not changes:
+        return {"error": "Nothing to update: provide at least one field to change."}
 
-    result = await api.post("firewall.alias.set", {"alias": current}, path_suffix=uuid)
+    # set_item is an upsert, so an unknown UUID would create a new alias.
+    raw = await api.get("firewall.alias.get", path_suffix=uuid)
+    if not raw.get("alias", {}).get("name"):
+        return {"error": f"Alias '{uuid}' not found."}
+
+    result = await api.post("firewall.alias.set", {"alias": changes}, path_suffix=uuid)
+    outcome = await _finish_alias_write(api, result, ok="saved")
     get_config_cache(ctx).invalidate()
     return {
-        "result": result.get("result", ""),
+        **outcome,
         "uuid": uuid,
     }
 
@@ -600,9 +630,10 @@ async def opn_delete_alias(
     api = get_api(ctx)
     api.require_writes()
     result = await api.post("firewall.alias.del", path_suffix=uuid)
+    outcome = await _finish_alias_write(api, result, ok="deleted")
     get_config_cache(ctx).invalidate()
     return {
-        "result": result.get("result", ""),
+        **outcome,
         "uuid": uuid,
     }
 
@@ -624,9 +655,10 @@ async def opn_toggle_alias(
     api = get_api(ctx)
     api.require_writes()
     result = await api.post("firewall.alias.toggle", path_suffix=uuid)
+    outcome = await _finish_alias_write(api, result, ok="enabled|disabled")
     get_config_cache(ctx).invalidate()
     return {
-        "result": result.get("result", ""),
+        **outcome,
         "uuid": uuid,
     }
 
