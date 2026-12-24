@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **`opn_update_alias` failed with HTTP 500 on OPNsense 26.7:** it posted the `get_item`
+  response back to `set_item`, but select fields and `content` come back as option maps.
+  Only the changed fields are sent now, so omitted settings (including the masked
+  `password` and multi-value fields such as `proto`) stay untouched (#16).
+- **Alias changes were saved but not applied:** add, update, delete and toggle now call
+  `firewall/alias/reconfigure` after a successful write and return `reconfigure_status`.
+- `opn_update_alias` refuses unknown UUIDs, which `set_item` would otherwise create, and
+  alias writes return OPNsense's `validations` when a change is rejected.
+
 ## [0.4.2] - 2026-11-03
 
 ### Security
